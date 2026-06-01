@@ -24,6 +24,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from inference import predict_vegetation_mask
+
 
 # ----------------------------- Parameters ---------------------------------- #
 
@@ -54,6 +56,12 @@ class AnalysisParams:
     # Resize cap (longest side) for performance. None = no resize.
     max_side: Optional[int] = 1024
 
+    # Optional v2 U-Net checkpoint. When provided and loadable, the model's
+    # predicted vegetation mask replaces the ExG-based soil rule. Missing or
+    # unloadable checkpoints silently fall back to v1 behavior.
+    model_path: Optional[str] = None
+    model_threshold: float = 0.5
+
 
 # ----------------------------- Result struct ------------------------------- #
 
@@ -70,6 +78,7 @@ class AnalysisResult:
     overlay_bgr: np.ndarray               # H x W x 3, uint8 (original + colored class overlay)
     zone_map: Optional[np.ndarray] = None # H x W, int32 cluster id, or None
     zone_overlay_bgr: Optional[np.ndarray] = None
+    vegetation_source: str = "cv"  # "cv" (ExG threshold) or "unet"
     stats: dict = field(default_factory=dict)
 
 
@@ -100,7 +109,14 @@ def analyze(image_bgr: np.ndarray, params: Optional[AnalysisParams] = None) -> A
     indices = _compute_indices(img)
     score = _health_score(indices, params.index)
 
-    class_map = _classify_pixels(score, indices["exg"], params)
+    veg_mask = None
+    vegetation_source = "cv"
+    if params.model_path:
+        veg_mask = predict_vegetation_mask(img, params.model_path, params.model_threshold)
+        if veg_mask is not None:
+            vegetation_source = "unet"
+
+    class_map = _classify_pixels(score, indices["exg"], params, veg_mask=veg_mask)
     unhealthy_mask = _clean_mask((class_map == 1).astype(np.uint8) * 255, params.morph_kernel)
 
     heatmap = _heatmap(score)
@@ -123,7 +139,8 @@ def analyze(image_bgr: np.ndarray, params: Optional[AnalysisParams] = None) -> A
         overlay_bgr=overlay,
         zone_map=zone_map,
         zone_overlay_bgr=zone_overlay,
-        stats=stats,
+        vegetation_source=vegetation_source,
+        stats={**stats, "vegetation_source": vegetation_source},
     )
 
 
@@ -183,8 +200,17 @@ def _health_score(indices: dict, mode: str) -> np.ndarray:
     return np.clip(score, 0.0, 1.0).astype(np.float32)
 
 
-def _classify_pixels(score: np.ndarray, exg: np.ndarray, p: AnalysisParams) -> np.ndarray:
-    """Per-pixel labels: 0 soil, 1 unhealthy, 2 stressed, 3 healthy."""
+def _classify_pixels(
+    score: np.ndarray,
+    exg: np.ndarray,
+    p: AnalysisParams,
+    veg_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Per-pixel labels: 0 soil, 1 unhealthy, 2 stressed, 3 healthy.
+
+    If `veg_mask` (uint8 H x W, 1 = vegetation) is provided, it determines the
+    soil-vs-vegetation split; otherwise the v1 ExG threshold is used.
+    """
     class_map = np.zeros(score.shape, dtype=np.uint8)
 
     # Tier by score
@@ -195,8 +221,11 @@ def _classify_pixels(score: np.ndarray, exg: np.ndarray, p: AnalysisParams) -> n
     unhealthy = (score < p.stressed_threshold) & (exg >= p.soil_exg_max)
     class_map[unhealthy] = 1
 
-    # Truly bare (very low greenness) -> soil
-    soil = exg < p.soil_exg_max
+    if veg_mask is not None:
+        # Model-driven soil/vegetation split overrides ExG rule.
+        soil = veg_mask.astype(bool) == False  # noqa: E712
+    else:
+        soil = exg < p.soil_exg_max
     class_map[soil] = 0
     return class_map
 

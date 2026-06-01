@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -15,6 +16,8 @@ import streamlit as st
 from PIL import Image
 
 from analyzer import CLASS_COLORS_BGR, CLASS_NAMES, AnalysisParams, analyze
+
+DEFAULT_MODEL_PATH = "models/checkpoints/unet_leaf.pt"
 
 
 st.set_page_config(
@@ -89,6 +92,30 @@ st.sidebar.markdown("---")
 enable_zones = st.sidebar.checkbox("Show K-means management zones", value=True)
 zone_k = st.sidebar.slider("Number of zones", 2, 8, 4, 1, disabled=not enable_zones)
 
+st.sidebar.markdown("---")
+st.sidebar.subheader("🧠 v2: U-Net vegetation mask")
+ckpt_exists = Path(DEFAULT_MODEL_PATH).exists()
+use_model = st.sidebar.checkbox(
+    "Use trained U-Net if available",
+    value=ckpt_exists,
+    help=(
+        "When a checkpoint at models/checkpoints/unet_leaf.pt exists, the U-Net's "
+        "predicted vegetation mask replaces the ExG-based soil rule. "
+        "Falls back to v1 CV automatically if the model is missing or fails to load."
+    ),
+)
+model_path_input = st.sidebar.text_input(
+    "Checkpoint path", value=DEFAULT_MODEL_PATH, disabled=not use_model
+)
+model_threshold = st.sidebar.slider(
+    "Model mask threshold", 0.1, 0.9, 0.5, 0.05, disabled=not use_model
+)
+if use_model and not Path(model_path_input).exists():
+    st.sidebar.warning(
+        "No checkpoint found at that path — v1 CV fallback will be used. "
+        "Train one with `python train.py --data-dir <plantvillage_segmented>`."
+    )
+
 
 # ----------------------------- Header -------------------------------------- #
 
@@ -130,11 +157,20 @@ params = AnalysisParams(
     enable_zoning=bool(enable_zones),
     zone_clusters=int(zone_k),
     max_side=int(max_side),
+    model_path=(model_path_input if use_model else None),
+    model_threshold=float(model_threshold),
 )
 
 with st.spinner("Analyzing field…"):
     result = analyze(bgr, params)
 
+source_label = "U-Net (v2)" if result.vegetation_source == "unet" else "ExG threshold (v1)"
+source_color = "#16a34a" if result.vegetation_source == "unet" else "#6b7280"
+st.markdown(
+    f"<div style='font-size:13px;margin-bottom:6px;'>Vegetation mask source: "
+    f"<span style='color:{source_color};font-weight:600;'>{source_label}</span></div>",
+    unsafe_allow_html=True,
+)
 st.markdown(class_legend_html(), unsafe_allow_html=True)
 
 

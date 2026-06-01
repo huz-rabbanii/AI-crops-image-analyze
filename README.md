@@ -117,3 +117,61 @@ in a trained segmentation model, replace `_classify_pixels` with a call that
 runs inference on `image_bgr` and returns a same-shape `uint8` label map using
 the same class IDs (`0 soil, 1 unhealthy, 2 stressed, 3 healthy`). Everything
 downstream — overlays, stats, downloads, UI — keeps working unchanged.
+
+---
+
+## v2 — U-Net vegetation mask (this branch)
+
+v2 adds an optional PyTorch U-Net that predicts a leaf / vegetation mask and
+plugs into the existing pipeline. When a trained checkpoint exists, the U-Net
+replaces the ExG-based soil rule; when no checkpoint is found (or PyTorch is
+not installed), the analyzer **silently falls back to the v1 CV pipeline** —
+so the app never breaks.
+
+New files:
+
+```
+models/unet.py          # small PyTorch U-Net (BatchNorm, ~7M params @ base=32)
+data/plantvillage.py    # PlantVillage `segmented/` loader (derives leaf mask)
+train.py                # training loop (BCE + Dice, AdamW, IoU validation)
+inference.py            # lazy-imports torch; returns None on any failure
+requirements-train.txt  # torch / torchvision / tqdm (kept separate from v1)
+```
+
+### Train the model
+
+1. Download PlantVillage from <https://github.com/spMohanty/PlantVillage-Dataset>
+   and unzip the `segmented/` folder somewhere local (e.g. `./plantvillage_segmented`).
+2. Install the training deps:
+
+   ```powershell
+   pip install -r requirements-train.txt
+   ```
+3. Train (CPU works for a quick run; GPU strongly recommended for full data):
+
+   ```powershell
+   python train.py --data-dir ./plantvillage_segmented --epochs 5 --batch-size 16
+   ```
+
+   The best checkpoint is saved to `models/checkpoints/unet_leaf.pt`
+   (gitignored).
+
+### Use the model in the app
+
+- Restart `streamlit run app.py`.
+- In the sidebar under **🧠 v2: U-Net vegetation mask**, toggle
+  *"Use trained U-Net if available"*. The vegetation-source badge above the
+  visuals will show **U-Net (v2)** instead of **ExG threshold (v1)** when the
+  model is active.
+
+### How v2 changes the pipeline
+
+| Step | v1 | v2 (with checkpoint) |
+|------|----|----|
+| Soil / vegetation split | `ExG < soil_threshold` | U-Net predicted mask |
+| Healthy / stressed / unhealthy tiers | Index thresholds | Index thresholds (unchanged) |
+| Overlays, stats, downloads, UI | unchanged | unchanged |
+
+This isolates the learned component to a single, swappable step. v3 will
+extend the same pattern to multi-class anomaly segmentation
+(weed / waterway / double-plant / nutrient deficiency) on Agriculture-Vision.
